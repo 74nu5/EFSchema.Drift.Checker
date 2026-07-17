@@ -15,6 +15,9 @@ public enum DiffType
     ForeignKeyMismatch,
     IndexMissingInDatabase,
     IndexMissingInModel,
+    IndexMismatch,
     UniqueConstraintMismatch,
+    DefaultValueMismatch,
+    ComputedColumnMismatch,
     SchemaMismatch
 }

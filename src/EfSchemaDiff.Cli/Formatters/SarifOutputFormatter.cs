@@ -152,7 +152,10 @@ public sealed class SarifOutputFormatter : IOutputFormatter
         "ForeignKeyMismatch" => "A foreign key differs between EF Core and the database.",
         "IndexMissingInDatabase" => "An index exists in the EF Core model but is absent from the database.",
         "IndexMissingInModel" => "An index exists in the database but is absent from the EF Core model.",
+        "IndexMismatch" => "An index with the same name differs in columns or uniqueness between EF Core and the database.",
         "UniqueConstraintMismatch" => "A unique constraint differs between EF Core and the database.",
+        "DefaultValueMismatch" => "The default value of a column differs between EF Core and the database.",
+        "ComputedColumnMismatch" => "The computed-column expression differs between EF Core and the database.",
         "SchemaMismatch" => "The SQL schema of a table differs between EF Core and the database.",
         _ => ruleId
     };

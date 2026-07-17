@@ -496,4 +496,155 @@ public sealed class SchemaComparerTests
 
         result.Differences.Should().NotContain(d => d.Type == DiffType.PrimaryKeyMismatch);
     }
+
+    // -----------------------------------------------------------------------
+    // Structural comparison — Foreign keys (same name, different definition)
+    // -----------------------------------------------------------------------
+
+    [Fact]
+    public void Compare_ForeignKey_SameName_DifferentPrincipalColumns_ReportsMismatch()
+    {
+        var efFk = new ForeignKeyDefinition { Name = "FK_Orders_Customer", PrincipalTable = "Customers", Columns = ["CustomerId"], PrincipalColumns = ["Id"] };
+        var dbFk = new ForeignKeyDefinition { Name = "FK_Orders_Customer", PrincipalTable = "Customers", Columns = ["CustomerId"], PrincipalColumns = ["LegacyId"] };
+        var ef = Schema(Table("Orders", foreignKeys: [efFk]));
+        var db = Schema(Table("Orders", foreignKeys: [dbFk]));
+
+        var result = _sut.Compare(ef, db, DefaultOptions);
+
+        result.Differences.Should().ContainSingle()
+            .Which.Should().Match<SchemaDifference>(d =>
+                d.Type == DiffType.ForeignKeyMismatch &&
+                d.ConstraintName == "FK_Orders_Customer" &&
+                d.Severity == DiffSeverity.Warning);
+    }
+
+    [Fact]
+    public void Compare_ForeignKey_SameName_IdenticalDefinition_NoDiff()
+    {
+        var fk = new ForeignKeyDefinition { Name = "FK_Orders_Customer", PrincipalTable = "Customers", Columns = ["CustomerId"], PrincipalColumns = ["Id"] };
+        var ef = Schema(Table("Orders", foreignKeys: [fk]));
+        var db = Schema(Table("Orders", foreignKeys: [fk]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().NotContain(d => d.Type == DiffType.ForeignKeyMismatch);
+    }
+
+    // -----------------------------------------------------------------------
+    // Structural comparison — Indexes (same name, different definition)
+    // -----------------------------------------------------------------------
+
+    [Fact]
+    public void Compare_Index_SameName_DifferentColumns_ReportsMismatch()
+    {
+        var efIdx = new IndexDefinition { Name = "IX_Orders", Columns = ["CustomerId"] };
+        var dbIdx = new IndexDefinition { Name = "IX_Orders", Columns = ["CustomerId", "OrderDate"] };
+        var ef = Schema(Table("Orders", indexes: [efIdx]));
+        var db = Schema(Table("Orders", indexes: [dbIdx]));
+
+        var result = _sut.Compare(ef, db, DefaultOptions);
+
+        result.Differences.Should().ContainSingle()
+            .Which.Should().Match<SchemaDifference>(d =>
+                d.Type == DiffType.IndexMismatch &&
+                d.IndexName == "IX_Orders" &&
+                d.Severity == DiffSeverity.Warning);
+    }
+
+    [Fact]
+    public void Compare_Index_SameName_DifferentUniqueness_ReportsMismatch()
+    {
+        var efIdx = new IndexDefinition { Name = "IX_Users_Email", Columns = ["Email"], IsUnique = true };
+        var dbIdx = new IndexDefinition { Name = "IX_Users_Email", Columns = ["Email"], IsUnique = false };
+        var ef = Schema(Table("Users", indexes: [efIdx]));
+        var db = Schema(Table("Users", indexes: [dbIdx]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().ContainSingle(d => d.Type == DiffType.IndexMismatch);
+    }
+
+    // -----------------------------------------------------------------------
+    // Structural comparison — Unique constraints (same name, different columns)
+    // -----------------------------------------------------------------------
+
+    [Fact]
+    public void Compare_UniqueConstraint_SameName_DifferentColumns_ReportsMismatch()
+    {
+        var efUc = new UniqueConstraintDefinition { Name = "AK_Users", Columns = ["Email"] };
+        var dbUc = new UniqueConstraintDefinition { Name = "AK_Users", Columns = ["Email", "TenantId"] };
+        var ef = Schema(Table("Users", uniqueConstraints: [efUc]));
+        var db = Schema(Table("Users", uniqueConstraints: [dbUc]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().ContainSingle(d => d.Type == DiffType.UniqueConstraintMismatch);
+    }
+
+    // -----------------------------------------------------------------------
+    // Default value comparison (Info; normalised)
+    // -----------------------------------------------------------------------
+
+    [Fact]
+    public void Compare_DefaultValue_Differs_ReportsInfo()
+    {
+        var ef = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Status", StoreType = "int", DefaultValueSql = "0" }]));
+        var db = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Status", StoreType = "int", DefaultValueSql = "((1))" }]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().ContainSingle(d => d.Type == DiffType.DefaultValueMismatch && d.Severity == DiffSeverity.Info);
+    }
+
+    [Fact]
+    public void Compare_DefaultValue_EquivalentAfterNormalization_NoDiff()
+    {
+        // SQL Server wraps scalar defaults in doubled parentheses: "((0))" ≡ EF "0".
+        var ef = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Status", StoreType = "int", DefaultValueSql = "0" }]));
+        var db = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Status", StoreType = "int", DefaultValueSql = "((0))" }]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().NotContain(d => d.Type == DiffType.DefaultValueMismatch);
+    }
+
+    [Fact]
+    public void Compare_DefaultValue_OnlyOnOneSide_NoDiff()
+    {
+        // EF frequently does not model a DB-managed default — reporting it would be noise.
+        var ef = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Status", StoreType = "int" }]));
+        var db = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Status", StoreType = "int", DefaultValueSql = "((0))" }]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().NotContain(d => d.Type == DiffType.DefaultValueMismatch);
+    }
+
+    // -----------------------------------------------------------------------
+    // Computed column comparison (Info; normalised)
+    // -----------------------------------------------------------------------
+
+    [Fact]
+    public void Compare_ComputedColumn_ExpressionDiffers_ReportsInfo()
+    {
+        var ef = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Full", StoreType = "nvarchar", IsComputed = true, ComputedColumnSql = "[A]+[B]" }]));
+        var db = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Full", StoreType = "nvarchar", IsComputed = true, ComputedColumnSql = "[A]-[B]" }]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().ContainSingle(d => d.Type == DiffType.ComputedColumnMismatch && d.Severity == DiffSeverity.Info);
+    }
+
+    [Fact]
+    public void Compare_ComputedColumn_EquivalentAfterNormalization_NoDiff()
+    {
+        var ef = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Full", StoreType = "nvarchar", IsComputed = true, ComputedColumnSql = "[A] + [B]" }]));
+        var db = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Full", StoreType = "nvarchar", IsComputed = true, ComputedColumnSql = "([A]+[B])" }]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().NotContain(d => d.Type == DiffType.ComputedColumnMismatch);
+    }
 }
