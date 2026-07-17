@@ -320,6 +320,7 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
             // would otherwise produce false positives.
             if (!ColumnsEqualOrdered(efFk.Columns, dbFk.Columns)
                 || !string.Equals(efFk.PrincipalTable, dbFk.PrincipalTable, StringComparison.OrdinalIgnoreCase)
+                || SchemasDiffer(efFk.PrincipalSchema, dbFk.PrincipalSchema)
                 || !ColumnsEqualOrdered(efFk.PrincipalColumns, dbFk.PrincipalColumns))
             {
                 differences.Add(new SchemaDifference
@@ -556,8 +557,22 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
     private static bool ColumnsEqualSet(IReadOnlyList<string> a, IReadOnlyList<string> b) =>
         new HashSet<string>(a, StringComparer.OrdinalIgnoreCase).SetEquals(b);
 
-    private static string DescribeForeignKey(ForeignKeyDefinition fk) =>
-        $"({string.Join(", ", fk.Columns)}) → {fk.PrincipalTable}({string.Join(", ", fk.PrincipalColumns)})";
+    /// <summary>
+    /// Whether two principal schemas represent a genuine difference. EF leaves the schema
+    /// null for the model's default schema while the database always reports a concrete one
+    /// (e.g. <c>dbo</c>); treating null as a mismatch would fire on virtually every FK, so a
+    /// difference is only flagged when both sides name a schema.
+    /// </summary>
+    private static bool SchemasDiffer(string? a, string? b) =>
+        a is not null && b is not null && !string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static string DescribeForeignKey(ForeignKeyDefinition fk)
+    {
+        var principal = fk.PrincipalSchema is null
+            ? fk.PrincipalTable
+            : $"{fk.PrincipalSchema}.{fk.PrincipalTable}";
+        return $"({string.Join(", ", fk.Columns)}) → {principal}({string.Join(", ", fk.PrincipalColumns)})";
+    }
 
     private static string DescribeIndex(IndexDefinition idx) =>
         $"({string.Join(", ", idx.Columns)}){(idx.IsUnique ? " UNIQUE" : string.Empty)}";
@@ -575,11 +590,50 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
         var sb = new StringBuilder(sql.Length);
         foreach (var ch in sql)
         {
-            if (char.IsWhiteSpace(ch) || ch is '(' or ')' or '[' or ']')
+            if (char.IsWhiteSpace(ch) || ch is '[' or ']')
                 continue;
             sb.Append(char.ToLowerInvariant(ch));
         }
 
-        return sb.Length == 0 ? null : sb.ToString();
+        // Inner parentheses carry operator precedence and MUST be preserved — otherwise
+        // "(A+B)*C" and "A+(B*C)" would normalise identically and real drift would be missed.
+        // Only the redundant fully-enclosing wrapper pairs SQL Server adds are stripped,
+        // e.g. "((0))" → "0" or "([A]+[B])" → "a+b".
+        var normalized = StripEnclosingParens(sb.ToString());
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    /// <summary>Removes fully-enclosing outer parenthesis pairs while leaving inner ones intact.</summary>
+    private static string StripEnclosingParens(string s)
+    {
+        while (s.Length >= 2 && s[0] == '(' && s[^1] == ')')
+        {
+            var depth = 0;
+            var enclosing = true;
+
+            for (var i = 0; i < s.Length; i++)
+            {
+                if (s[i] == '(')
+                {
+                    depth++;
+                }
+                else if (s[i] == ')')
+                {
+                    depth--;
+                    // The opening paren is closed before the end → it does not wrap the whole
+                    // expression (e.g. "(a+b)*c"), so there is nothing to strip.
+                    if (depth == 0 && i != s.Length - 1)
+                    {
+                        enclosing = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!enclosing || depth != 0) break;
+            s = s[1..^1];
+        }
+
+        return s;
     }
 }

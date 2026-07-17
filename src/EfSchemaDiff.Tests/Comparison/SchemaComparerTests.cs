@@ -647,4 +647,48 @@ public sealed class SchemaComparerTests
         _sut.Compare(ef, db, DefaultOptions).Differences
             .Should().NotContain(d => d.Type == DiffType.ComputedColumnMismatch);
     }
+
+    [Fact]
+    public void Compare_ComputedColumn_DifferentParenthesization_ReportsMismatch()
+    {
+        // Inner parentheses change precedence — these are genuinely different expressions
+        // and must NOT normalise to the same value.
+        var ef = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Calc", StoreType = "int", IsComputed = true, ComputedColumnSql = "([A] + [B]) * [C]" }]));
+        var db = Schema(Table("T", columns: [Col("Id", "int"),
+            new ColumnDefinition { Name = "Calc", StoreType = "int", IsComputed = true, ComputedColumnSql = "[A] + ([B] * [C])" }]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().ContainSingle(d => d.Type == DiffType.ComputedColumnMismatch);
+    }
+
+    // -----------------------------------------------------------------------
+    // Foreign key — principal schema
+    // -----------------------------------------------------------------------
+
+    [Fact]
+    public void Compare_ForeignKey_SameName_DifferentPrincipalSchema_ReportsMismatch()
+    {
+        var efFk = new ForeignKeyDefinition { Name = "FK_Orders_Customer", PrincipalSchema = "sales", PrincipalTable = "Customers", Columns = ["CustomerId"], PrincipalColumns = ["Id"] };
+        var dbFk = new ForeignKeyDefinition { Name = "FK_Orders_Customer", PrincipalSchema = "dbo", PrincipalTable = "Customers", Columns = ["CustomerId"], PrincipalColumns = ["Id"] };
+        var ef = Schema(Table("Orders", foreignKeys: [efFk]));
+        var db = Schema(Table("Orders", foreignKeys: [dbFk]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().ContainSingle(d => d.Type == DiffType.ForeignKeyMismatch);
+    }
+
+    [Fact]
+    public void Compare_ForeignKey_NullPrincipalSchemaVsConcrete_NoMismatch()
+    {
+        // EF leaves the schema null for the default schema; the DB reports 'dbo'. This must
+        // not be treated as drift, or every FK would be flagged.
+        var efFk = new ForeignKeyDefinition { Name = "FK_Orders_Customer", PrincipalSchema = null, PrincipalTable = "Customers", Columns = ["CustomerId"], PrincipalColumns = ["Id"] };
+        var dbFk = new ForeignKeyDefinition { Name = "FK_Orders_Customer", PrincipalSchema = "dbo", PrincipalTable = "Customers", Columns = ["CustomerId"], PrincipalColumns = ["Id"] };
+        var ef = Schema(Table("Orders", foreignKeys: [efFk]));
+        var db = Schema(Table("Orders", foreignKeys: [dbFk]));
+
+        _sut.Compare(ef, db, DefaultOptions).Differences
+            .Should().NotContain(d => d.Type == DiffType.ForeignKeyMismatch);
+    }
 }
