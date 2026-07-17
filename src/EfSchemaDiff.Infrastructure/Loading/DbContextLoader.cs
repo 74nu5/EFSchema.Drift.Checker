@@ -34,11 +34,12 @@ public sealed class DbContextLoader : IDbContextLoader
         string? startupAssemblyPath,
         string dbContextTypeName,
         string connectionString,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ICollection<string>? diagnostics = null)
     {
         // Run in a thread-pool thread so the caller's synchronisation context is not blocked.
         return Task.Run(() => LoadAndExtract(
-            assemblyPath, startupAssemblyPath, dbContextTypeName, connectionString), cancellationToken);
+            assemblyPath, startupAssemblyPath, dbContextTypeName, connectionString, diagnostics), cancellationToken);
     }
 
     // -----------------------------------------------------------------------
@@ -49,7 +50,8 @@ public sealed class DbContextLoader : IDbContextLoader
         string assemblyPath,
         string? startupAssemblyPath,
         string dbContextTypeName,
-        string connectionString)
+        string connectionString,
+        ICollection<string>? diagnostics = null)
     {
         // Fail fast with a clear message if the target project uses a different EF Core major version.
         CheckEfCoreVersionCompatibility(assemblyPath);
@@ -60,12 +62,13 @@ public sealed class DbContextLoader : IDbContextLoader
         {
             var assembly = alc.LoadFromAssemblyPath(assemblyPath);
             var dbContextType = FindDbContextType(assembly, dbContextTypeName);
+            diagnostics?.Add($"Resolved DbContext type: {dbContextType.FullName ?? dbContextType.Name}");
 
             DbContext? dbContext =
-                    TryLoadViaDesignTimeFactory(assembly, dbContextType, connectionString)
-                 ?? TryLoadViaOptionsConstructor(dbContextType, connectionString)
-                 ?? TryLoadViaHostBuilder(alc, startupAssemblyPath, dbContextType, connectionString)
-                 ?? TryLoadViaNoArgConstructor(dbContextType);
+                    TryLoadViaDesignTimeFactory(assembly, dbContextType, connectionString, diagnostics)
+                 ?? TryLoadViaOptionsConstructor(dbContextType, connectionString, diagnostics)
+                 ?? TryLoadViaHostBuilder(alc, startupAssemblyPath, dbContextType, connectionString, diagnostics)
+                 ?? TryLoadViaNoArgConstructor(dbContextType, diagnostics);
 
             if (dbContext is null)
                 throw new InvalidOperationException(
@@ -182,9 +185,14 @@ public sealed class DbContextLoader : IDbContextLoader
             $"Available: {string.Join(", ", candidates.Select(t => t.Name))}");
     }
 
+    private const string Strategy1 = "IDesignTimeDbContextFactory<T>";
+    private const string Strategy2 = "DbContextOptions constructor";
+    private const string Strategy3 = "IHostBuilder / generic host";
+    private const string Strategy4 = "parameterless constructor";
+
     /// <summary>Strategy 1 — <c>IDesignTimeDbContextFactory&lt;T&gt;</c>.</summary>
     private static DbContext? TryLoadViaDesignTimeFactory(
-        Assembly assembly, Type dbContextType, string connectionString)
+        Assembly assembly, Type dbContextType, string connectionString, ICollection<string>? diagnostics)
     {
         try
         {
@@ -194,26 +202,35 @@ public sealed class DbContextLoader : IDbContextLoader
                              .GetTypes()
                              .FirstOrDefault(t => !t.IsAbstract && factoryInterface.IsAssignableFrom(t));
 
-            if (factoryType is null) return null;
+            if (factoryType is null)
+            {
+                diagnostics?.Add($"skipped  {Strategy1}: no factory type found in the assembly.");
+                return null;
+            }
 
             var factory = Activator.CreateInstance(factoryType);
-            if (factory is null) return null;
+            if (factory is null) { diagnostics?.Add($"skipped  {Strategy1}: factory could not be instantiated."); return null; }
 
             var createMethod = factoryInterface.GetMethod("CreateDbContext");
-            if (createMethod is null) return null;
+            if (createMethod is null) { diagnostics?.Add($"skipped  {Strategy1}: CreateDbContext method not found."); return null; }
 
             // Pass the connection string as a command-line arg; some factories consume it.
             var args = new[] { "--connection", connectionString };
-            return createMethod.Invoke(factory, new object[] { args }) as DbContext;
+            var ctx = createMethod.Invoke(factory, new object[] { args }) as DbContext;
+            diagnostics?.Add(ctx is not null
+                ? $"loaded   {Strategy1} (via {factoryType.Name})."
+                : $"skipped  {Strategy1}: factory returned null.");
+            return ctx;
         }
-        catch
+        catch (Exception ex)
         {
+            diagnostics?.Add($"failed   {Strategy1}: {Describe(ex)}");
             return null;
         }
     }
 
     /// <summary>Strategy 2 — constructor accepting <c>DbContextOptions</c>.</summary>
-    private static DbContext? TryLoadViaOptionsConstructor(Type dbContextType, string connectionString)
+    private static DbContext? TryLoadViaOptionsConstructor(Type dbContextType, string connectionString, ICollection<string>? diagnostics)
     {
         try
         {
@@ -226,12 +243,19 @@ public sealed class DbContextLoader : IDbContextLoader
                 dbContextType.GetConstructor([typeof(DbContextOptions<>).MakeGenericType(dbContextType)])
                 ?? dbContextType.GetConstructor([typeof(DbContextOptions)]);
 
-            if (ctor is null) return null;
+            if (ctor is null)
+            {
+                diagnostics?.Add($"skipped  {Strategy2}: no constructor accepting DbContextOptions.");
+                return null;
+            }
 
-            return (DbContext?)Activator.CreateInstance(dbContextType, optionsBuilder.Options);
+            var ctx = (DbContext?)Activator.CreateInstance(dbContextType, optionsBuilder.Options);
+            diagnostics?.Add($"loaded   {Strategy2}.");
+            return ctx;
         }
-        catch
+        catch (Exception ex)
         {
+            diagnostics?.Add($"failed   {Strategy2}: {Describe(ex)}");
             return null;
         }
     }
@@ -244,9 +268,14 @@ public sealed class DbContextLoader : IDbContextLoader
         EfSchemaDiffLoadContext alc,
         string? startupAssemblyPath,
         Type dbContextType,
-        string connectionString)
+        string connectionString,
+        ICollection<string>? diagnostics)
     {
-        if (startupAssemblyPath is null) return null;
+        if (startupAssemblyPath is null)
+        {
+            diagnostics?.Add($"skipped  {Strategy3}: no --startup-assembly provided.");
+            return null;
+        }
 
         try
         {
@@ -255,18 +284,21 @@ public sealed class DbContextLoader : IDbContextLoader
             var programType = startupAssembly.GetTypes()
                 .FirstOrDefault(t => t.Name == "Program");
 
-            if (programType is null) return null;
+            if (programType is null) { diagnostics?.Add($"skipped  {Strategy3}: no 'Program' type in the startup assembly."); return null; }
 
             var createHostBuilder = programType.GetMethod(
                 "CreateHostBuilder",
                 BindingFlags.Public | BindingFlags.Static,
                 [typeof(string[])]);
 
-            if (createHostBuilder is null) return null;
+            if (createHostBuilder is null) { diagnostics?.Add($"skipped  {Strategy3}: no public static CreateHostBuilder(string[])."); return null; }
 
             if (createHostBuilder.Invoke(null, new object[] { Array.Empty<string>() })
                 is not IHostBuilder hostBuilder)
+            {
+                diagnostics?.Add($"skipped  {Strategy3}: CreateHostBuilder did not return an IHostBuilder.");
                 return null;
+            }
 
             // Inject the connection string via in-memory configuration so the startup
             // code can bind it regardless of the key it uses.
@@ -281,10 +313,15 @@ public sealed class DbContextLoader : IDbContextLoader
             // Build the host but do NOT start it; we only need the service container.
             var host = hostBuilder.Build();
             using var scope = host.Services.CreateScope();
-            return scope.ServiceProvider.GetService(dbContextType) as DbContext;
+            var ctx = scope.ServiceProvider.GetService(dbContextType) as DbContext;
+            diagnostics?.Add(ctx is not null
+                ? $"loaded   {Strategy3}."
+                : $"skipped  {Strategy3}: DbContext not registered in the host's service container.");
+            return ctx;
         }
-        catch
+        catch (Exception ex)
         {
+            diagnostics?.Add($"failed   {Strategy3}: {Describe(ex)}");
             return null;
         }
     }
@@ -293,18 +330,36 @@ public sealed class DbContextLoader : IDbContextLoader
     /// Strategy 4 — no-arg constructor fallback.
     /// Works for contexts that fully configure themselves in <c>OnConfiguring</c>.
     /// </summary>
-    private static DbContext? TryLoadViaNoArgConstructor(Type dbContextType)
+    private static DbContext? TryLoadViaNoArgConstructor(Type dbContextType, ICollection<string>? diagnostics)
     {
         var ctor = dbContextType.GetConstructor(Type.EmptyTypes);
-        if (ctor is null) return null;
+        if (ctor is null)
+        {
+            diagnostics?.Add($"skipped  {Strategy4}: no parameterless constructor.");
+            return null;
+        }
 
         try
         {
-            return (DbContext?)Activator.CreateInstance(dbContextType);
+            var ctx = (DbContext?)Activator.CreateInstance(dbContextType);
+            diagnostics?.Add($"loaded   {Strategy4}.");
+            return ctx;
         }
-        catch
+        catch (Exception ex)
         {
+            diagnostics?.Add($"failed   {Strategy4}: {Describe(ex)}");
             return null;
         }
+    }
+
+    /// <summary>Compact one-line exception description for verbose diagnostics.</summary>
+    private static string Describe(Exception ex)
+    {
+        var root = ex;
+        while (root.InnerException is not null)
+            root = root.InnerException;
+        return root == ex
+            ? $"{ex.GetType().Name}: {ex.Message}"
+            : $"{ex.GetType().Name}: {ex.Message} → {root.GetType().Name}: {root.Message}";
     }
 }

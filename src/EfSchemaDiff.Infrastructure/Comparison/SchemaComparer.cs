@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using EfSchemaDiff.Core.Interfaces;
 using EfSchemaDiff.Core.Models;
@@ -195,6 +196,51 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
                     ColumnName = efCol.Name
                 });
             }
+
+            // Default value — reported only when BOTH sides declare one, since EF frequently
+            // does not model database-managed defaults (which would otherwise be noise).
+            // Info severity: SQL Server and EF format the expression differently, so this is
+            // advisory rather than an error gate.
+            var efDefault = NormalizeSql(efCol.DefaultValueSql);
+            var dbDefault = NormalizeSql(dbCol.DefaultValueSql);
+            if (efDefault is not null && dbDefault is not null && efDefault != dbDefault)
+            {
+                differences.Add(new SchemaDifference
+                {
+                    Type = DiffType.DefaultValueMismatch,
+                    Severity = DiffSeverity.Info,
+                    ObjectName = ColumnObjectName(efTable, efCol),
+                    Details = $"Column '{efCol.Name}' in '{efTable.FullName}' has a default-value mismatch.",
+                    ExpectedValue = efCol.DefaultValueSql,
+                    ActualValue = dbCol.DefaultValueSql,
+                    SchemaName = efTable.Schema,
+                    TableName = efTable.Name,
+                    ColumnName = efCol.Name
+                });
+            }
+
+            // Computed column expression — only when both sides mark the column computed and
+            // expose an expression. Info severity for the same formatting-divergence reason.
+            if (efCol.IsComputed && dbCol.IsComputed)
+            {
+                var efComputed = NormalizeSql(efCol.ComputedColumnSql);
+                var dbComputed = NormalizeSql(dbCol.ComputedColumnSql);
+                if (efComputed is not null && dbComputed is not null && efComputed != dbComputed)
+                {
+                    differences.Add(new SchemaDifference
+                    {
+                        Type = DiffType.ComputedColumnMismatch,
+                        Severity = DiffSeverity.Info,
+                        ObjectName = ColumnObjectName(efTable, efCol),
+                        Details = $"Column '{efCol.Name}' in '{efTable.FullName}' has a computed-expression mismatch.",
+                        ExpectedValue = efCol.ComputedColumnSql,
+                        ActualValue = dbCol.ComputedColumnSql,
+                        SchemaName = efTable.Schema,
+                        TableName = efTable.Name,
+                        ColumnName = efCol.Name
+                    });
+                }
+            }
         }
 
         var efColumnLookup = efColumns
@@ -252,7 +298,7 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
 
         foreach (var efFk in efTable.ForeignKeys)
         {
-            if (!dbFkLookup.ContainsKey(efFk.Name))
+            if (!dbFkLookup.TryGetValue(efFk.Name, out var dbFk))
             {
                 differences.Add(new SchemaDifference
                 {
@@ -261,6 +307,30 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
                     ObjectName = efTable.FullName,
                     Details = $"Foreign key '{efFk.Name}' on table '{efTable.FullName}' exists in the EF model but not in the database.",
                     ExpectedValue = efFk.Name,
+                    SchemaName = efTable.Schema,
+                    TableName = efTable.Name,
+                    ConstraintName = efFk.Name
+                });
+                continue;
+            }
+
+            // Same name on both sides — compare the actual referencing/referenced columns and
+            // the principal table. Delete behaviour is intentionally left out: EF client-side
+            // behaviours (Restrict, ClientSetNull, …) all collapse to the same DB action and
+            // would otherwise produce false positives.
+            if (!ColumnsEqualOrdered(efFk.Columns, dbFk.Columns)
+                || !string.Equals(efFk.PrincipalTable, dbFk.PrincipalTable, StringComparison.OrdinalIgnoreCase)
+                || SchemasDiffer(efFk.PrincipalSchema, dbFk.PrincipalSchema)
+                || !ColumnsEqualOrdered(efFk.PrincipalColumns, dbFk.PrincipalColumns))
+            {
+                differences.Add(new SchemaDifference
+                {
+                    Type = DiffType.ForeignKeyMismatch,
+                    Severity = DiffSeverity.Warning,
+                    ObjectName = efTable.FullName,
+                    Details = $"Foreign key '{efFk.Name}' on table '{efTable.FullName}' differs in columns or referenced table.",
+                    ExpectedValue = DescribeForeignKey(efFk),
+                    ActualValue = DescribeForeignKey(dbFk),
                     SchemaName = efTable.Schema,
                     TableName = efTable.Name,
                     ConstraintName = efFk.Name
@@ -300,7 +370,7 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
 
         foreach (var efIdx in efTable.Indexes)
         {
-            if (!dbIndexLookup.ContainsKey(efIdx.Name))
+            if (!dbIndexLookup.TryGetValue(efIdx.Name, out var dbIdx))
             {
                 differences.Add(new SchemaDifference
                 {
@@ -309,6 +379,26 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
                     ObjectName = efTable.FullName,
                     Details = $"Index '{efIdx.Name}' on table '{efTable.FullName}' exists in the EF model but not in the database.",
                     ExpectedValue = efIdx.Name,
+                    SchemaName = efTable.Schema,
+                    TableName = efTable.Name,
+                    IndexName = efIdx.Name
+                });
+                continue;
+            }
+
+            // Same name on both sides — compare the key columns (order matters for indexes)
+            // and uniqueness. Filter expression and clustering are omitted: EF and SQL Server
+            // format filter predicates differently, and clustering is often unknown to EF.
+            if (!ColumnsEqualOrdered(efIdx.Columns, dbIdx.Columns) || efIdx.IsUnique != dbIdx.IsUnique)
+            {
+                differences.Add(new SchemaDifference
+                {
+                    Type = DiffType.IndexMismatch,
+                    Severity = DiffSeverity.Warning,
+                    ObjectName = efTable.FullName,
+                    Details = $"Index '{efIdx.Name}' on table '{efTable.FullName}' differs in columns or uniqueness.",
+                    ExpectedValue = DescribeIndex(efIdx),
+                    ActualValue = DescribeIndex(dbIdx),
                     SchemaName = efTable.Schema,
                     TableName = efTable.Name,
                     IndexName = efIdx.Name
@@ -348,7 +438,7 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
 
         foreach (var efUc in efTable.UniqueConstraints)
         {
-            if (!dbUcLookup.ContainsKey(efUc.Name))
+            if (!dbUcLookup.TryGetValue(efUc.Name, out var dbUc))
             {
                 differences.Add(new SchemaDifference
                 {
@@ -357,6 +447,24 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
                     ObjectName = efTable.FullName,
                     Details = $"Unique constraint '{efUc.Name}' on table '{efTable.FullName}' exists in the EF model but not in the database.",
                     ExpectedValue = efUc.Name,
+                    SchemaName = efTable.Schema,
+                    TableName = efTable.Name,
+                    ConstraintName = efUc.Name
+                });
+                continue;
+            }
+
+            // Same name on both sides — compare the constrained columns (order-independent).
+            if (!ColumnsEqualSet(efUc.Columns, dbUc.Columns))
+            {
+                differences.Add(new SchemaDifference
+                {
+                    Type = DiffType.UniqueConstraintMismatch,
+                    Severity = DiffSeverity.Warning,
+                    ObjectName = efTable.FullName,
+                    Details = $"Unique constraint '{efUc.Name}' on table '{efTable.FullName}' differs in columns.",
+                    ExpectedValue = string.Join(", ", efUc.Columns),
+                    ActualValue = string.Join(", ", dbUc.Columns),
                     SchemaName = efTable.Schema,
                     TableName = efTable.Name,
                     ConstraintName = efUc.Name
@@ -433,5 +541,99 @@ public sealed class SchemaComparer(IStoreTypeNormalizer storeTypeNormalizer) : I
     {
         var regexPattern = "^" + Regex.Escape(pattern).Replace(@"\*", ".*") + "$";
         return Regex.IsMatch(value, regexPattern, RegexOptions.IgnoreCase);
+    }
+
+    /// <summary>Ordered, case-insensitive column-list equality (index/FK column order is significant).</summary>
+    private static bool ColumnsEqualOrdered(IReadOnlyList<string> a, IReadOnlyList<string> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+            if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
+
+    /// <summary>Order-independent, case-insensitive column-set equality (unique-constraint columns).</summary>
+    private static bool ColumnsEqualSet(IReadOnlyList<string> a, IReadOnlyList<string> b) =>
+        new HashSet<string>(a, StringComparer.OrdinalIgnoreCase).SetEquals(b);
+
+    /// <summary>
+    /// Whether two principal schemas represent a genuine difference. EF leaves the schema
+    /// null for the model's default schema while the database always reports a concrete one
+    /// (e.g. <c>dbo</c>); treating null as a mismatch would fire on virtually every FK, so a
+    /// difference is only flagged when both sides name a schema.
+    /// </summary>
+    private static bool SchemasDiffer(string? a, string? b) =>
+        a is not null && b is not null && !string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static string DescribeForeignKey(ForeignKeyDefinition fk)
+    {
+        var principal = fk.PrincipalSchema is null
+            ? fk.PrincipalTable
+            : $"{fk.PrincipalSchema}.{fk.PrincipalTable}";
+        return $"({string.Join(", ", fk.Columns)}) → {principal}({string.Join(", ", fk.PrincipalColumns)})";
+    }
+
+    private static string DescribeIndex(IndexDefinition idx) =>
+        $"({string.Join(", ", idx.Columns)}){(idx.IsUnique ? " UNIQUE" : string.Empty)}";
+
+    /// <summary>
+    /// Canonicalises a SQL fragment (default value or computed expression) so that cosmetic
+    /// differences between how EF Core and SQL Server render the same expression — surrounding
+    /// parentheses, square-bracket quoting, whitespace, casing — do not register as drift.
+    /// Returns null for null/blank input.
+    /// </summary>
+    private static string? NormalizeSql(string? sql)
+    {
+        if (string.IsNullOrWhiteSpace(sql)) return null;
+
+        var sb = new StringBuilder(sql.Length);
+        foreach (var ch in sql)
+        {
+            if (char.IsWhiteSpace(ch) || ch is '[' or ']')
+                continue;
+            sb.Append(char.ToLowerInvariant(ch));
+        }
+
+        // Inner parentheses carry operator precedence and MUST be preserved — otherwise
+        // "(A+B)*C" and "A+(B*C)" would normalise identically and real drift would be missed.
+        // Only the redundant fully-enclosing wrapper pairs SQL Server adds are stripped,
+        // e.g. "((0))" → "0" or "([A]+[B])" → "a+b".
+        var normalized = StripEnclosingParens(sb.ToString());
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    /// <summary>Removes fully-enclosing outer parenthesis pairs while leaving inner ones intact.</summary>
+    private static string StripEnclosingParens(string s)
+    {
+        while (s.Length >= 2 && s[0] == '(' && s[^1] == ')')
+        {
+            var depth = 0;
+            var enclosing = true;
+
+            for (var i = 0; i < s.Length; i++)
+            {
+                if (s[i] == '(')
+                {
+                    depth++;
+                }
+                else if (s[i] == ')')
+                {
+                    depth--;
+                    // The opening paren is closed before the end → it does not wrap the whole
+                    // expression (e.g. "(a+b)*c"), so there is nothing to strip.
+                    if (depth == 0 && i != s.Length - 1)
+                    {
+                        enclosing = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!enclosing || depth != 0) break;
+            s = s[1..^1];
+        }
+
+        return s;
     }
 }

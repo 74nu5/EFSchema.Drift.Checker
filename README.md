@@ -124,6 +124,7 @@ ef-schema-diff compare [options]
 | `--output-file` | | — | — | Write formatted output to a file instead of stdout. |
 | `--min-severity` | | — | `Warning` | Minimum severity to report: `Error`, `Warning`, `Info`. |
 | `--no-color` | | — | `false` | Disable ANSI colour output (useful in terminals without colour support). |
+| `--verbose` | `-v` | — | `false` | Print diagnostics, including why each `DbContext`-loading strategy was skipped or failed. |
 
 ### Exit Codes
 
@@ -351,20 +352,25 @@ Before loading anything, the tool reads the EF Core version from your assembly's
 | Diff Type | Severity | Description |
 |---|---|---|
 | `TableMissingInDatabase` | Error | Table exists in the EF model but not in the database. |
-| `TableMissingInModel` | Info | Table exists in the database but not in the EF model. |
+| `TableMissingInModel` | Warning | Table exists in the database but not in the EF model. |
 | `ColumnMissingInDatabase` | Error | Column exists in the EF model but not in the database. |
 | `ColumnMissingInModel` | Warning | Column exists in the database but not in the EF model. |
 | `ColumnTypeMismatch` | Error | Column store type differs between EF model and database. |
-| `NullabilityMismatch` | Warning | Nullability differs between EF model and database. |
+| `NullabilityMismatch` | Error | Nullability differs between EF model and database. |
 | `MaxLengthMismatch` | Warning | Max length differs between EF model and database. |
 | `PrecisionMismatch` | Warning | Numeric precision differs. |
 | `ScaleMismatch` | Warning | Numeric scale differs. |
-| `PrimaryKeyMismatch` | Error | Primary key definition differs. |
-| `ForeignKeyMismatch` | Warning | Foreign key definition differs. |
+| `PrimaryKeyMismatch` | Error | Primary key column set differs. |
+| `ForeignKeyMismatch` | Warning | Foreign key is missing on one side, or a same-named FK differs in columns or referenced table. |
 | `IndexMissingInDatabase` | Warning | Index defined in EF model is absent from the database. |
 | `IndexMissingInModel` | Info | Index exists in the database but is not in the EF model. |
-| `UniqueConstraintMismatch` | Warning | Unique constraint definition differs. |
+| `IndexMismatch` | Warning | A same-named index differs in key columns or uniqueness. |
+| `UniqueConstraintMismatch` | Warning | Unique constraint is missing on one side, or a same-named constraint differs in columns. |
+| `DefaultValueMismatch` | Info | Column default value differs (when both sides declare one). |
+| `ComputedColumnMismatch` | Info | Computed-column expression differs (when both sides are computed). |
 | `SchemaMismatch` | Warning | Table schema differs between EF model and database. |
+
+> Structural comparisons for foreign keys, indexes, and unique constraints match objects **by name** across both sides and then compare their definition (columns, uniqueness, referenced table). `DefaultValueMismatch` and `ComputedColumnMismatch` normalise cosmetic formatting differences (parentheses, bracket quoting, whitespace, casing) before comparing, and are emitted at `Info` severity — below the default `--min-severity Warning` gate — so they inform without failing a build unless you opt in.
 
 ---
 
@@ -425,21 +431,27 @@ Pass `--no-color` or set the standard `NO_COLOR=1` / `TERM=dumb` environment var
 Contributions are welcome! Please open an issue before submitting a large pull request so we can align on the approach.
 
 ```bash
-git clone https://github.com/your-org/ef-schema-diff.git
-cd ef-schema-diff
+git clone https://github.com/74nu5/EFSchema.Drift.Checker.git
+cd EFSchema.Drift.Checker
 dotnet build
-dotnet test
+dotnet test --filter "Category!=Integration"   # fast unit tests
+dotnet test --filter "Category=Integration"     # requires Docker (spins up SQL Server)
 ```
 
 The solution is structured as follows:
 
 ```
 src/
-├── EfSchemaDiff.Core/           # Interfaces and neutral DTOs (no EF Core dependency)
-├── EfSchemaDiff.Infrastructure/ # ALC loader, EF model extractor, SQL Server reader, comparer
-├── EfSchemaDiff.Cli/            # System.CommandLine entry point, formatters, Spectre.Console UX
-└── EfSchemaDiff.Tests/          # xUnit unit tests (73 tests)
+├── EfSchemaDiff.Core/             # Interfaces and neutral DTOs (no EF Core dependency)
+├── EfSchemaDiff.Infrastructure/   # ALC loader, EF model extractor, SQL Server reader, comparer
+├── EfSchemaDiff.Cli/              # System.CommandLine entry point, formatters, Spectre.Console UX
+├── EfSchemaDiff.Tests/            # xUnit unit tests
+└── EfSchemaDiff.IntegrationTests/ # Testcontainers-based SQL Server integration tests
 ```
+
+Integration tests are tagged `[Trait("Category", "Integration")]` and are excluded from the
+default unit-test run. They require a working Docker daemon (Testcontainers starts a real
+SQL Server container).
 
 ---
 

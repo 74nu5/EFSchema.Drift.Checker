@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Test
+    name: Build & Unit Test
     runs-on: ubuntu-latest
 
     steps:
@@ -19,11 +19,74 @@ jobs:
         with:
           dotnet-version: '10.x'
 
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
       - name: Restore
         run: dotnet restore
 
       - name: Build
         run: dotnet build --configuration Release --no-restore
 
-      - name: Test
-        run: dotnet test --configuration Release --no-build --verbosity normal
+      - name: Verify formatting
+        # Non-blocking: reports style drift without failing the pipeline.
+        continue-on-error: true
+        run: dotnet format --verify-no-changes --no-restore
+
+      - name: Unit tests (with coverage)
+        run: >
+          dotnet test
+          --configuration Release
+          --no-build
+          --verbosity normal
+          --filter "Category!=Integration"
+          --collect:"XPlat Code Coverage"
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: '**/coverage.cobertura.xml'
+          if-no-files-found: ignore
+
+  integration-test:
+    name: Integration Test (SQL Server)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build --configuration Release --no-restore
+
+      - name: Integration tests
+        # Spins up a real SQL Server via Testcontainers (Docker is available on the runner).
+        run: >
+          dotnet test src/EfSchemaDiff.IntegrationTests/EfSchemaDiff.IntegrationTests.csproj
+          --configuration Release
+          --no-build
+          --verbosity normal
+          --filter "Category=Integration"

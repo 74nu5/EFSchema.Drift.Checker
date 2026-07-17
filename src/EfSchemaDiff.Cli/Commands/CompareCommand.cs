@@ -70,6 +70,11 @@ public static class CompareCommand
         description: "Disable ANSI colour output (only affects 'table' format).",
         getDefaultValue: () => false);
 
+    private static readonly Option<bool> VerboseOption = new(
+        aliases: ["--verbose", "-v"],
+        description: "Print diagnostic details, including why each DbContext-loading strategy was attempted, skipped or failed.",
+        getDefaultValue: () => false);
+
     private static readonly Option<string> MinSeverityOption = new(
         "--min-severity",
         description: "Minimum severity to include in output and exit-code evaluation: Error, Warning (default), Info.",
@@ -95,6 +100,7 @@ public static class CompareCommand
         command.AddOption(OutputFileOption);
         command.AddOption(NoColorOption);
         command.AddOption(MinSeverityOption);
+        command.AddOption(VerboseOption);
 
         command.SetHandler(HandleAsync);
         return command;
@@ -109,6 +115,7 @@ public static class CompareCommand
         var pr = ctx.ParseResult;
 
         var noColor         = pr.GetValueForOption(NoColorOption);
+        var verbose         = pr.GetValueForOption(VerboseOption);
         var assemblyPath    = pr.GetValueForOption(AssemblyOption)!;
         var contextName     = pr.GetValueForOption(ContextOption);
         var startupAssembly = pr.GetValueForOption(StartupAssemblyOption);
@@ -167,6 +174,7 @@ public static class CompareCommand
             // Step 1 — Load EF Core model
             // ----------------------------------------------------------------
             DatabaseSchema efSchema;
+            var loadDiagnostics = verbose ? new List<string>() : null;
             try
             {
                 efSchema = await progress.Status()
@@ -175,14 +183,16 @@ public static class CompareCommand
                     .StartAsync("Loading EF Core model...", async _ =>
                         await new DbContextLoader(new EfModelExtractor())
                             .LoadAndExtractAsync(assemblyPath, startupAssembly,
-                                contextName ?? string.Empty, connection, cancellationToken));
+                                contextName ?? string.Empty, connection, cancellationToken, loadDiagnostics));
 
                 progress.MarkupLine($"[green]✔[/] EF Core model loaded    [dim]({efSchema.Tables.Count} {Pluralize(efSchema.Tables.Count, "entity", "entities")})[/]");
+                RenderDiagnostics(progress, loadDiagnostics);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 progress.MarkupLine("[red]✘[/] Failed to load EF Core model");
+                RenderDiagnostics(progress, loadDiagnostics);
                 RenderException(progress, ex);
                 ctx.ExitCode = ExitContextError;
                 return;
@@ -330,6 +340,15 @@ public static class CompareCommand
             (null, { } d)  => d,
             _              => "(connection string)",
         };
+    }
+
+    /// <summary>Writes the verbose DbContext-loading trace (one dimmed line per strategy) to stderr.</summary>
+    private static void RenderDiagnostics(IAnsiConsole console, IReadOnlyCollection<string>? diagnostics)
+    {
+        if (diagnostics is null || diagnostics.Count == 0) return;
+
+        foreach (var line in diagnostics)
+            console.MarkupLine($"  [dim]· {Markup.Escape(line)}[/]");
     }
 
     private static void RenderException(IAnsiConsole console, Exception ex)

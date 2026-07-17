@@ -3,6 +3,7 @@
     <Project Path="src/EfSchemaDiff.Cli/EfSchemaDiff.Cli.csproj" />
     <Project Path="src/EfSchemaDiff.Core/EfSchemaDiff.Core.csproj" />
     <Project Path="src/EfSchemaDiff.Infrastructure/EfSchemaDiff.Infrastructure.csproj" />
+    <Project Path="src/EfSchemaDiff.IntegrationTests/EfSchemaDiff.IntegrationTests.csproj" />
     <Project Path="src/EfSchemaDiff.Tests/EfSchemaDiff.Tests.csproj" />
   </Folder>
 </Solution>

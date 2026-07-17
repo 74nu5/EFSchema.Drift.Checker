@@ -1,0 +1,15 @@
+<Project>
+
+  <!--
+    Shared build settings for every project in the repository.
+    Individual .csproj files only need to declare what is specific to them
+    (packaging metadata, OutputType, test settings, …).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+
+</Project>
